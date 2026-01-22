@@ -17,6 +17,27 @@ Maestro is a VM provisioning and monitoring system built on **Uncloud**. It cons
 
 ---
 
+## Implementation Phases
+
+```
+Phase 0:   Project Foundation ✓ (done)
+Phase 1:   Core Infrastructure (config, logging, DB, provider interface)
+Phase 2A:  OrbStack Provider (no SSH - for local testing)
+Phase 3:   Collector Binary (node + central modes)
+Phase 4:   Provisioner Binary (client + daemon + bootstrap)
+Phase 4.5: Integration Testing with OrbStack
+Phase 2B:  SSH Infrastructure + DigitalOcean Provider
+Phase 2C:  Hetzner Provider
+Phase 5:   Web UI
+Phase 6:   E2E Testing (all providers)
+Phase 7:   Documentation & Release
+Post-MVP:  uc Command Proxy (/v1/uc endpoint)
+```
+
+> **Why this order?** OrbStack doesn't need SSH, so we build and test core binaries first, then add SSH complexity for cloud providers.
+
+---
+
 ## Uncloud Reference
 
 Maestro uses [Uncloud](https://uncloud.run/) as its container orchestration substrate.
@@ -106,6 +127,26 @@ cmd := exec.Command("uc",
 - **Bootstrap:** Laptop's SSH key used to access first machine
 - **Post-bootstrap:** Daemon generates its own keypair (never leaves cluster)
 - Daemon's public key injected into worker VMs during creation
+
+### uc Command Exposure (Option C - Hybrid)
+
+**MVP:** Daemon handles provisioning commands directly:
+- `uc machine add` - join machines to cluster
+- `uc deploy` - deploy collectors globally
+
+**Post-MVP:** Generic proxy endpoint for other commands:
+```
+POST /v1/uc
+{"command": ["logs", "-f", "myservice"], "stream": true}
+```
+
+| MVP (direct) | Post-MVP (via /v1/uc) |
+|--------------|----------------------|
+| `machine add` | `logs`, `exec` |
+| `deploy` | `scale`, `ls`, `ps` |
+| | `inspect`, `volume` |
+
+**Security:** Commands validated via allowlist/blocklist before execution.
 
 ---
 
@@ -399,6 +440,7 @@ maestro/
 │   │   ├── orbstack/      # local dev (macOS)
 │   │   ├── hetzner/
 │   │   └── digitalocean/
+│   ├── ssh/               # SSH key management & executor
 │   ├── provisioner/       # provisioner logic
 │   │   ├── client/
 │   │   ├── daemon/
