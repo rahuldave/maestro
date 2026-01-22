@@ -7,12 +7,16 @@
 1. [Overview](#overview)
 2. [Phase 0: Project Foundation](#phase-0-project-foundation)
 3. [Phase 1: Core Infrastructure](#phase-1-core-infrastructure)
-4. [Phase 2: Provider Implementations](#phase-2-provider-implementations)
+4. [Phase 2A: OrbStack Provider](#phase-2a-orbstack-provider)
 5. [Phase 3: Collector Binary](#phase-3-collector-binary)
 6. [Phase 4: Provisioner Binary](#phase-4-provisioner-binary)
-7. [Phase 5: Web UI](#phase-5-web-ui)
-8. [Phase 6: Integration & E2E Testing](#phase-6-integration--e2e-testing)
-9. [Phase 7: Documentation & Release](#phase-7-documentation--release)
+7. [Phase 4.5: Integration Testing with OrbStack](#phase-45-integration-testing-with-orbstack)
+8. [Phase 2B: SSH Infrastructure + DigitalOcean](#phase-2b-ssh-infrastructure--digitalocean)
+9. [Phase 2C: Hetzner Provider](#phase-2c-hetzner-provider)
+10. [Phase 5: Web UI](#phase-5-web-ui)
+11. [Phase 6: E2E Testing](#phase-6-e2e-testing)
+12. [Phase 7: Documentation & Release](#phase-7-documentation--release)
+13. [Post-MVP: uc Command Proxy](#post-mvp-uc-command-proxy)
 
 ---
 
@@ -373,15 +377,15 @@ go test -v ./internal/database/... -run TestMigrations
 
 ---
 
-## Phase 2: Provider Implementations
+## Phase 2A: OrbStack Provider
 
-**Goal:** Implement OrbStack (local dev), Hetzner, and DigitalOcean providers.
+**Goal:** Implement OrbStack provider for local development and testing (no SSH needed).
 
-### 2.1 OrbStack Provider (Local Development)
+> **Why OrbStack first?** OrbStack doesn't require SSH key management, allowing us to build and test the core binary logic before adding SSH complexity.
+
+### 2A.1 OrbStack Provider Implementation
 
 **File:** `internal/provider/orbstack/orbstack.go`
-
-OrbStack is used for local development and testing on macOS. It provides lightweight Linux VMs with zero SSH configuration needed.
 
 ```go
 type OrbStackProvider struct{}
@@ -416,7 +420,7 @@ orb list --format json
 orb -m <name> <command>
 ```
 
-**Key differences from cloud providers:**
+**Key characteristics:**
 - No SSH key management needed - OrbStack handles it transparently
 - No API token required
 - Machine creation is synchronous
@@ -425,16 +429,163 @@ orb -m <name> <command>
 
 **Supported distros:** ubuntu, debian, fedora, alpine, arch, etc.
 
-### 2.3 Hetzner Provider
+### 2A.2 Command Executor Interface
+
+To abstract SSH vs OrbStack command execution:
+
+**File:** `internal/provider/executor.go`
+
+```go
+// CommandExecutor runs commands on a VM
+type CommandExecutor interface {
+    Run(ctx context.Context, vmID string, cmd []string) (stdout, stderr []byte, err error)
+    RunStream(ctx context.Context, vmID string, cmd []string, stdout, stderr io.Writer) error
+}
+
+// OrbStack implementation
+type OrbStackExecutor struct{}
+
+func (e *OrbStackExecutor) Run(ctx context.Context, vmID string, cmd []string) ([]byte, []byte, error) {
+    // orb -m <vmID> <cmd...>
+}
+
+// SSH implementation (for Phase 2B)
+type SSHExecutor struct {
+    privateKey []byte
+    user       string
+}
+
+func (e *SSHExecutor) Run(ctx context.Context, vmID string, cmd []string) ([]byte, []byte, error) {
+    // SSH to VM and run command
+}
+```
+
+### 2A.3 Deliverables
+
+- [ ] `internal/provider/orbstack/` - OrbStack provider
+- [ ] `internal/provider/executor.go` - Command executor interface
+- [ ] `internal/provider/factory.go` - Provider factory (OrbStack only for now)
+
+### 2A.4 Testing Phase 2A
+
+```bash
+# Unit tests
+go test -v ./internal/provider/orbstack/...
+
+# Integration tests (requires OrbStack on macOS)
+go test -v -tags=integration ./internal/provider/orbstack/...
+```
+
+### 2A.5 Documentation Phase 2A
+
+- [ ] Godoc for OrbStack provider
+- [ ] `docs/providers.md` - Started, OrbStack section complete
+
+---
+
+## Phase 2B: SSH Infrastructure + DigitalOcean
+
+> **Note:** This phase comes AFTER Phase 4 (Provisioner Binary) so we can integration test with OrbStack first.
+
+**Goal:** Add SSH key management and DigitalOcean provider.
+
+### 2B.1 SSH Key Management
+
+**File:** `internal/ssh/keys.go`
+
+```go
+// KeyPair represents an SSH key pair
+type KeyPair struct {
+    PrivateKey []byte
+    PublicKey  []byte
+    Fingerprint string
+}
+
+// GenerateKeyPair creates a new ED25519 key pair
+func GenerateKeyPair() (*KeyPair, error)
+
+// LoadKeyPair loads a key pair from files
+func LoadKeyPair(privatePath string) (*KeyPair, error)
+
+// SaveKeyPair saves a key pair to files
+func (kp *KeyPair) Save(privatePath string) error
+```
+
+**File:** `internal/ssh/executor.go`
+
+```go
+type SSHExecutor struct {
+    privateKey []byte
+    user       string
+    timeout    time.Duration
+}
+
+func NewSSHExecutor(privateKey []byte, user string) *SSHExecutor
+func (e *SSHExecutor) Run(ctx context.Context, host string, cmd []string) ([]byte, []byte, error)
+func (e *SSHExecutor) RunStream(ctx context.Context, host string, cmd []string, stdout, stderr io.Writer) error
+```
+
+### 2B.2 DigitalOcean Provider
+
+**File:** `internal/provider/digitalocean/digitalocean.go`
+
+```go
+type DigitalOceanProvider struct {
+    client     *godo.Client
+    sshKeyID   int  // DO SSH key ID for injection
+}
+
+func New(token string, sshPublicKey []byte) (*DigitalOceanProvider, error)
+func (p *DigitalOceanProvider) Name() string
+func (p *DigitalOceanProvider) CreateVM(ctx context.Context, req provider.CreateVMRequest) (*provider.VM, error)
+func (p *DigitalOceanProvider) DeleteVM(ctx context.Context, id string) error
+func (p *DigitalOceanProvider) GetVM(ctx context.Context, id string) (*provider.VM, error)
+func (p *DigitalOceanProvider) ListVMs(ctx context.Context, filter provider.VMFilter) ([]*provider.VM, error)
+```
+
+**Key implementation details:**
+- Register SSH public key with DO on provider init
+- Inject key ID during droplet creation
+- Wait for droplet to be ready (status: active)
+- Use public IP for SSH access
+
+**Dependencies:**
+- `github.com/digitalocean/godo`
+
+### 2B.3 Deliverables
+
+- [ ] `internal/ssh/` - SSH key management and executor
+- [ ] `internal/provider/digitalocean/` - DigitalOcean provider
+- [ ] Update factory with DigitalOcean
+
+### 2B.4 Testing Phase 2B
+
+```bash
+# Unit tests
+go test -v ./internal/ssh/...
+go test -v ./internal/provider/digitalocean/...
+
+# Integration tests (requires DO token)
+DIGITALOCEAN_TOKEN=xxx go test -v -tags=integration ./internal/provider/digitalocean/...
+```
+
+---
+
+## Phase 2C: Hetzner Provider
+
+**Goal:** Add Hetzner Cloud provider (same pattern as DigitalOcean).
+
+### 2C.1 Hetzner Provider
 
 **File:** `internal/provider/hetzner/hetzner.go`
 
 ```go
 type HetznerProvider struct {
-    client *hcloud.Client
+    client     *hcloud.Client
+    sshKeyID   int64  // Hetzner SSH key ID
 }
 
-func New(token string) (*HetznerProvider, error)
+func New(token string, sshPublicKey []byte) (*HetznerProvider, error)
 func (p *HetznerProvider) Name() string
 func (p *HetznerProvider) CreateVM(ctx context.Context, req provider.CreateVMRequest) (*provider.VM, error)
 func (p *HetznerProvider) DeleteVM(ctx context.Context, id string) error
@@ -446,97 +597,32 @@ func (p *HetznerProvider) ListVMs(ctx context.Context, filter provider.VMFilter)
 - `github.com/hetznercloud/hcloud-go/v2`
 
 **Key implementation details:**
-- SSH key management (create/reuse)
-- Server type mapping
-- Datacenter/region mapping
-- Tagging support
+- Register SSH public key with Hetzner on provider init
+- Inject key ID during server creation
+- Server type mapping (cx11, cx21, etc.)
+- Datacenter/location mapping
+- Tagging/labeling support
 - Wait for server ready with timeout
 
-### 2.4 DigitalOcean Provider
+### 2C.2 Deliverables
 
-**File:** `internal/provider/digitalocean/digitalocean.go`
+- [ ] `internal/provider/hetzner/` - Hetzner provider
+- [ ] Update factory with Hetzner
 
-```go
-type DigitalOceanProvider struct {
-    client *godo.Client
-}
-
-func New(token string) (*DigitalOceanProvider, error)
-// ... same interface methods
-```
-
-**Dependencies:**
-- `github.com/digitalocean/godo`
-
-### 2.5 Provider Factory
-
-**File:** `internal/provider/factory.go`
-
-```go
-func NewProvider(name string, config map[string]string) (Provider, error) {
-    switch name {
-    case "orbstack":
-        return orbstack.New()
-    case "hetzner":
-        return hetzner.New(config["token"])
-    case "digitalocean":
-        return digitalocean.New(config["token"])
-    default:
-        return nil, fmt.Errorf("unknown provider: %s", name)
-    }
-}
-```
-
-### 2.6 Deliverables
-
-- [ ] `internal/provider/orbstack/` - OrbStack implementation (local dev)
-- [ ] `internal/provider/hetzner/` - Hetzner implementation
-- [ ] `internal/provider/digitalocean/` - DigitalOcean implementation
-- [ ] `internal/provider/factory.go` - provider factory
-
-### 2.7 Testing Phase 2
-
-**Unit tests with mocks:**
-```go
-// internal/provider/hetzner/hetzner_test.go
-func TestCreateVM(t *testing.T) {
-    // Mock hcloud client
-    // Test successful creation
-    // Test error handling
-}
-```
-
-**Integration tests (requires credentials):**
-```go
-// +build integration
-
-// internal/provider/hetzner/hetzner_integration_test.go
-func TestCreateVMIntegration(t *testing.T) {
-    if os.Getenv("HETZNER_TOKEN") == "" {
-        t.Skip("HETZNER_TOKEN not set")
-    }
-    // Create real VM
-    // Verify it exists
-    // Delete it
-}
-```
+### 2C.3 Testing Phase 2C
 
 ```bash
-# Unit tests (no credentials needed)
-go test -v ./internal/provider/...
+# Unit tests
+go test -v ./internal/provider/hetzner/...
 
-# OrbStack integration tests (local, no credentials)
-go test -v -tags=integration ./internal/provider/orbstack/...
-
-# Cloud integration tests (requires credentials)
-HETZNER_TOKEN=xxx DIGITALOCEAN_TOKEN=xxx \
-  go test -v -tags=integration ./internal/provider/...
+# Integration tests (requires Hetzner token)
+HETZNER_TOKEN=xxx go test -v -tags=integration ./internal/provider/hetzner/...
 ```
 
-### 2.8 Documentation Phase 2
+### 2C.4 Documentation Phase 2C
 
-- [ ] `docs/providers.md` - provider configuration and usage
-- [ ] Godoc for provider implementations
+- [ ] Complete `docs/providers.md` with Hetzner section
+- [ ] Godoc for Hetzner provider
 
 ---
 
@@ -1003,6 +1089,86 @@ HETZNER_TOKEN=xxx ./bin/provisioner bootstrap --provider hetzner --region fsn1
 
 ---
 
+## Phase 4.5: Integration Testing with OrbStack
+
+**Goal:** Validate the complete system flow using OrbStack before adding cloud providers.
+
+> **Why here?** OrbStack doesn't need SSH, so we can test the full bootstrap → add workers → deploy collectors flow locally.
+
+### 4.5.1 Integration Test Scenarios
+
+**Scenario 1: Bootstrap Flow**
+```bash
+# 1. Create OrbStack VM for bootstrap node
+# 2. Install Docker + uc CLI on VM (via orb -m)
+# 3. Run uc machine init
+# 4. Deploy collector-central + provisioner-daemon
+# 5. Verify daemon is accessible
+# 6. Verify collector-central is running
+```
+
+**Scenario 2: Scale Workers**
+```bash
+# 1. Create 2 more OrbStack VMs
+# 2. Call daemon API to join machines (uc machine add)
+# 3. Deploy collectors globally
+# 4. Verify all 3 nodes reporting metrics
+```
+
+**Scenario 3: Drift Detection**
+```bash
+# 1. Stop a collector manually
+# 2. Verify daemon detects drift (COLLECTOR_STALE)
+# 3. Redeploy collectors
+# 4. Verify drift resolved
+```
+
+### 4.5.2 Test Implementation
+
+**File:** `tests/integration/orbstack_test.go`
+
+```go
+//go:build integration
+
+func TestBootstrapWithOrbStack(t *testing.T) {
+    // Skip if not on macOS or OrbStack not installed
+    if runtime.GOOS != "darwin" {
+        t.Skip("OrbStack only available on macOS")
+    }
+
+    provider, _ := orbstack.New()
+
+    // Create bootstrap VM
+    vm, err := provider.CreateVM(ctx, provider.CreateVMRequest{
+        Name: "maestro-test-bootstrap",
+        // ...
+    })
+    require.NoError(t, err)
+    defer provider.DeleteVM(ctx, vm.ID)
+
+    // Run bootstrap
+    // ...
+}
+```
+
+### 4.5.3 Running Integration Tests
+
+```bash
+# Run OrbStack integration tests
+go test -v -tags=integration ./tests/integration/... -run OrbStack
+
+# Clean up any leftover test VMs
+orb list | grep maestro-test | xargs -I {} orb delete {}
+```
+
+### 4.5.4 Deliverables
+
+- [ ] `tests/integration/orbstack_test.go` - OrbStack integration tests
+- [ ] `tests/integration/helpers.go` - Test utilities
+- [ ] All scenarios passing before moving to Phase 2B
+
+---
+
 ## Phase 5: Web UI
 
 **Goal:** Build the provisioner daemon web UI.
@@ -1168,6 +1334,125 @@ make test-e2e HETZNER_TOKEN=xxx
 - [ ] Automated testing on PR
 - [ ] Automated releases on tag
 - [ ] Docker image publishing
+
+---
+
+## Post-MVP: uc Command Proxy
+
+**Goal:** Expose full `uc` CLI functionality through the provisioner daemon API.
+
+> **Decision:** Option C - Hybrid approach. MVP handles provisioning commands only; post-MVP adds generic uc proxy.
+
+### Why Proxy Through Daemon?
+
+1. **Security:** User never gets direct SSH access to cluster machines
+2. **Simplicity:** User doesn't need `uc` CLI installed locally
+3. **Audit:** All commands go through daemon, can be logged
+4. **Flexibility:** Add validation, rate limiting, etc.
+
+### MVP vs Post-MVP Command Split
+
+| MVP (Daemon handles directly) | Post-MVP (via /v1/uc proxy) |
+|------------------------------|------------------------------|
+| `uc machine add` | `uc logs` |
+| `uc deploy` (collectors) | `uc exec` |
+| | `uc scale` |
+| | `uc ls`, `uc ps` |
+| | `uc inspect` |
+| | `uc volume *` |
+| | etc. |
+
+### Proxy API Design
+
+**Endpoint:** `POST /v1/uc`
+
+**Request:**
+```json
+{
+  "command": ["logs", "-f", "myservice"],
+  "stream": true,
+  "timeout": 30
+}
+```
+
+**Response (non-streaming):**
+```json
+{
+  "exit_code": 0,
+  "stdout": "...",
+  "stderr": "...",
+  "duration_ms": 1234
+}
+```
+
+**Response (streaming):** Server-Sent Events (SSE) for logs/exec
+
+### Implementation
+
+**File:** `internal/provisioner/api/uc_proxy.go`
+
+```go
+type UCProxyHandler struct {
+    socketPath string
+    allowlist  []string  // Allowed command prefixes
+    blocklist  []string  // Blocked commands (e.g., "machine rm")
+}
+
+func (h *UCProxyHandler) HandleProxy(w http.ResponseWriter, r *http.Request) {
+    var req UCProxyRequest
+    json.NewDecoder(r.Body).Decode(&req)
+
+    // Validate command
+    if err := h.validateCommand(req.Command); err != nil {
+        http.Error(w, err.Error(), http.StatusForbidden)
+        return
+    }
+
+    // Build uc command
+    args := append([]string{"--connect", fmt.Sprintf("unix://%s", h.socketPath)}, req.Command...)
+    cmd := exec.CommandContext(r.Context(), "uc", args...)
+
+    if req.Stream {
+        h.handleStreaming(w, cmd)
+    } else {
+        h.handleNonStreaming(w, cmd, req.Timeout)
+    }
+}
+```
+
+### Security Considerations
+
+**Allowlist approach:**
+```go
+allowlist := []string{
+    "logs",
+    "exec",
+    "ls", "ps",
+    "inspect",
+    "scale",
+    "service",
+    "volume",
+}
+```
+
+**Blocklist (even if in allowlist):**
+```go
+blocklist := []string{
+    "machine init",   // Only during bootstrap
+    "machine rm",     // Use daemon's delete endpoint instead
+    "caddy",          // System management
+    "dns",            // System management
+}
+```
+
+### Deliverables (Post-MVP)
+
+- [ ] `internal/provisioner/api/uc_proxy.go` - Proxy handler
+- [ ] Command validation (allowlist/blocklist)
+- [ ] Streaming support for logs/exec
+- [ ] Audit logging
+- [ ] Rate limiting (optional)
+- [ ] `docs/uc-proxy.md` - API documentation
 
 ---
 
