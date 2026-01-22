@@ -53,7 +53,7 @@
 - **Database:** SQLite (embedded)
 - **UI:** Go templates + Tailwind CSS
 - **Container Orchestration:** Uncloud
-- **Providers:** Hetzner Cloud, DigitalOcean
+- **Providers:** OrbStack (local dev), Hetzner Cloud, DigitalOcean
 
 ---
 
@@ -75,6 +75,7 @@ maestro/
 │   ├── database/          # SQLite helpers and migrations
 │   ├── provider/          # cloud provider interface + implementations
 │   │   ├── provider.go    # interface definition
+│   │   ├── orbstack/      # local dev (macOS)
 │   │   ├── hetzner/
 │   │   └── digitalocean/
 │   ├── provisioner/       # provisioner business logic
@@ -374,9 +375,57 @@ go test -v ./internal/database/... -run TestMigrations
 
 ## Phase 2: Provider Implementations
 
-**Goal:** Implement Hetzner and DigitalOcean providers.
+**Goal:** Implement OrbStack (local dev), Hetzner, and DigitalOcean providers.
 
-### 2.1 Hetzner Provider
+### 2.1 OrbStack Provider (Local Development)
+
+**File:** `internal/provider/orbstack/orbstack.go`
+
+OrbStack is used for local development and testing on macOS. It provides lightweight Linux VMs with zero SSH configuration needed.
+
+```go
+type OrbStackProvider struct{}
+
+func New() (*OrbStackProvider, error)
+func (p *OrbStackProvider) Name() string { return "orbstack" }
+func (p *OrbStackProvider) CreateVM(ctx context.Context, req provider.CreateVMRequest) (*provider.VM, error)
+func (p *OrbStackProvider) DeleteVM(ctx context.Context, id string) error
+func (p *OrbStackProvider) GetVM(ctx context.Context, id string) (*provider.VM, error)
+func (p *OrbStackProvider) ListVMs(ctx context.Context, filter provider.VMFilter) ([]*provider.VM, error)
+
+// OrbStack-specific: run command on VM without SSH
+func (p *OrbStackProvider) RunCommand(ctx context.Context, vmName string, cmd []string) ([]byte, error)
+```
+
+**CLI commands used:**
+```bash
+# Create VM (synchronous - returns when ready)
+orb create ubuntu:24.04 <name>
+
+# Delete VM
+orb delete <name>
+
+# Get VM info (JSON)
+orb info <name> --format json
+# Returns: {"record": {...}, "ip4": "192.168.x.x", "ip6": "..."}
+
+# List VMs (JSON)
+orb list --format json
+
+# Run command on VM (no SSH needed)
+orb -m <name> <command>
+```
+
+**Key differences from cloud providers:**
+- No SSH key management needed - OrbStack handles it transparently
+- No API token required
+- Machine creation is synchronous
+- Can run commands via `orb -m <name>` instead of SSH
+- VMs accessible at `<name>.orb.local`
+
+**Supported distros:** ubuntu, debian, fedora, alpine, arch, etc.
+
+### 2.3 Hetzner Provider
 
 **File:** `internal/provider/hetzner/hetzner.go`
 
@@ -403,7 +452,7 @@ func (p *HetznerProvider) ListVMs(ctx context.Context, filter provider.VMFilter)
 - Tagging support
 - Wait for server ready with timeout
 
-### 2.2 DigitalOcean Provider
+### 2.4 DigitalOcean Provider
 
 **File:** `internal/provider/digitalocean/digitalocean.go`
 
@@ -419,13 +468,15 @@ func New(token string) (*DigitalOceanProvider, error)
 **Dependencies:**
 - `github.com/digitalocean/godo`
 
-### 2.3 Provider Factory
+### 2.5 Provider Factory
 
 **File:** `internal/provider/factory.go`
 
 ```go
 func NewProvider(name string, config map[string]string) (Provider, error) {
     switch name {
+    case "orbstack":
+        return orbstack.New()
     case "hetzner":
         return hetzner.New(config["token"])
     case "digitalocean":
@@ -436,13 +487,14 @@ func NewProvider(name string, config map[string]string) (Provider, error) {
 }
 ```
 
-### 2.4 Deliverables
+### 2.6 Deliverables
 
+- [ ] `internal/provider/orbstack/` - OrbStack implementation (local dev)
 - [ ] `internal/provider/hetzner/` - Hetzner implementation
 - [ ] `internal/provider/digitalocean/` - DigitalOcean implementation
 - [ ] `internal/provider/factory.go` - provider factory
 
-### 2.5 Testing Phase 2
+### 2.7 Testing Phase 2
 
 **Unit tests with mocks:**
 ```go
@@ -473,12 +525,15 @@ func TestCreateVMIntegration(t *testing.T) {
 # Unit tests (no credentials needed)
 go test -v ./internal/provider/...
 
-# Integration tests (requires credentials)
+# OrbStack integration tests (local, no credentials)
+go test -v -tags=integration ./internal/provider/orbstack/...
+
+# Cloud integration tests (requires credentials)
 HETZNER_TOKEN=xxx DIGITALOCEAN_TOKEN=xxx \
   go test -v -tags=integration ./internal/provider/...
 ```
 
-### 2.6 Documentation Phase 2
+### 2.8 Documentation Phase 2
 
 - [ ] `docs/providers.md` - provider configuration and usage
 - [ ] Godoc for provider implementations

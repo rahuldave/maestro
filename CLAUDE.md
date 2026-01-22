@@ -88,6 +88,86 @@ Networking:
 3. **Imperative model** - Commands execute immediately, no background reconciliation
 4. **SSH-based management** - All operations go through SSH to any cluster machine
 
+### Uncloud Integration from Daemon
+
+The provisioner-daemon runs `uc` commands via CLI (not Go API):
+
+```go
+// Connect to local uncloudd via unix socket
+cmd := exec.Command("uc",
+    "--connect", "unix:///var/run/uncloud.sock",
+    "machine", "add",
+    "-i", "/var/lib/maestro/ssh/daemon_key",
+    "root@worker-ip",
+)
+```
+
+**SSH Key Model:**
+- **Bootstrap:** Laptop's SSH key used to access first machine
+- **Post-bootstrap:** Daemon generates its own keypair (never leaves cluster)
+- Daemon's public key injected into worker VMs during creation
+
+---
+
+## OrbStack Reference (Local Development)
+
+[OrbStack](https://orbstack.dev/) is used for local development and testing on macOS.
+
+### Why OrbStack?
+
+- Lightweight Linux VMs (faster than Docker Desktop)
+- No SSH key management needed
+- Synchronous VM creation
+- JSON API for automation
+
+### OrbStack CLI Commands
+
+```bash
+# Create VM (synchronous - returns when ready)
+orb create ubuntu:24.04 my-vm
+
+# Delete VM
+orb delete my-vm
+
+# Get VM info (includes IP address)
+orb info my-vm --format json
+
+# List all VMs
+orb list --format json
+
+# Run command on VM (no SSH needed!)
+orb -m my-vm uname -a
+
+# SSH access (automatic, no setup)
+ssh my-vm.orb.local
+```
+
+### OrbStack JSON Output
+
+```bash
+$ orb info my-vm --format json
+{
+  "record": {
+    "id": "...",
+    "name": "my-vm",
+    "image": {"distro": "ubuntu", "version": "24.04", "arch": "arm64"},
+    "state": "running"
+  },
+  "ip4": "192.168.x.x",
+  "ip6": "..."
+}
+```
+
+### Key Differences from Cloud Providers
+
+| Feature | OrbStack | Hetzner/DO |
+|---------|----------|------------|
+| SSH Keys | Automatic | Must inject public key |
+| API Token | Not needed | Required |
+| VM Creation | Synchronous | Synchronous (we wait) |
+| Run Commands | `orb -m vm cmd` | SSH |
+| Networking | `vm.orb.local` | Public IP |
+
 ---
 
 ## Development Workflow
@@ -98,6 +178,7 @@ Networking:
 - golangci-lint (`brew install golangci-lint`)
 - Docker (for building images)
 - Make
+- OrbStack (for local testing on macOS) - `brew install orbstack`
 
 ### Standard Commands
 
@@ -315,6 +396,7 @@ maestro/
 │   ├── config/            # configuration
 │   ├── database/          # SQLite layer
 │   ├── provider/          # cloud providers
+│   │   ├── orbstack/      # local dev (macOS)
 │   │   ├── hetzner/
 │   │   └── digitalocean/
 │   ├── provisioner/       # provisioner logic
@@ -433,5 +515,7 @@ go clean -cache
 - [Uncloud Documentation](https://uncloud.run/docs/)
 - [Uncloud GitHub](https://github.com/psviderski/uncloud)
 - [Go Package Docs](https://pkg.go.dev/github.com/psviderski/uncloud)
+- [OrbStack Documentation](https://docs.orbstack.dev/)
+- [OrbStack Machine Commands](https://docs.orbstack.dev/machines/commands)
 - [Hetzner Cloud API](https://docs.hetzner.cloud/)
 - [DigitalOcean API](https://docs.digitalocean.com/reference/api/)
