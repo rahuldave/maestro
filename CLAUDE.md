@@ -211,6 +211,55 @@ $ orb info my-vm --format json
 
 ---
 
+## Image Deployment (No External Registry)
+
+We use [unregistry](https://github.com/psviderski/unregistry) to deploy images without Docker Hub/GHCR.
+
+### Two-Hop Distribution
+
+```
+CI/CD ──docker pussh──▶ Central Machine ──uc image push──▶ Workers
+         (SSH)              (has image)        (unregistry)
+```
+
+### CI/CD Flow
+
+```bash
+# 1. Build image in CI
+docker build -t myapp:$SHA .
+
+# 2. Push to central machine (SSH tunnel, only missing layers)
+docker pussh myapp:$SHA root@central-machine
+
+# 3. Call provisioner API to deploy
+curl -X POST https://maestro.example.com/v1/deploy \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{"service": "myapp", "image": "myapp:'$SHA'"}'
+```
+
+### CI/CD Secrets Needed
+
+| Secret | Purpose |
+|--------|---------|
+| `CENTRAL_SSH_KEY` | SSH key to central machine (for `docker pussh`) |
+| `MAESTRO_TOKEN` | Admin token for provisioner API |
+
+### Local Dev (OrbStack)
+
+```bash
+docker build -t myapp:dev .
+docker pussh myapp:dev my-vm.orb.local
+```
+
+### Why No External Registry?
+
+- Images never leave your infrastructure
+- No registry to maintain or pay for
+- Layer deduplication (only transfers missing layers)
+- Works in air-gapped networks
+
+---
+
 ## Development Workflow
 
 ### Prerequisites

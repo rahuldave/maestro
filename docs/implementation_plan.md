@@ -1456,6 +1456,166 @@ blocklist := []string{
 
 ---
 
+## Image Deployment Strategy (No External Registry)
+
+**Goal:** Deploy images to the cluster without requiring Docker Hub, GHCR, or any external registry.
+
+### Overview
+
+We use [unregistry](https://github.com/psviderski/unregistry) for efficient image distribution:
+
+1. **CI/CD → Central:** `docker pussh` pushes images over SSH
+2. **Central → Workers:** `uc deploy` or `uc image push` distributes via unregistry
+
+```
+┌─────────────────┐     docker pussh      ┌─────────────────┐     uc image push     ┌─────────────────┐
+│    CI/CD        │ ───────────────────▶  │  Central        │ ──────────────────▶   │    Workers      │
+│  (GitHub Actions)│     (SSH tunnel)      │  Machine        │    (unregistry)       │                 │
+│                 │                        │                 │                        │                 │
+│ Builds image    │                        │ Has image in    │                        │ Receive image   │
+│ Has SSH key to  │                        │ local Docker    │                        │ via unregistry  │
+│ central only    │                        │ Has SSH keys to │                        │                 │
+│                 │                        │ all workers     │                        │                 │
+└─────────────────┘                        └─────────────────┘                        └─────────────────┘
+```
+
+### How unregistry Works
+
+- Adds `docker pussh` command (push over SSH)
+- Transfers only missing layers (like rsync for images)
+- Each uncloudd includes unregistry - machines can push/pull from each other
+- No external registry infrastructure needed
+
+### CI/CD Workflow
+
+**GitHub Actions Example:**
+
+```yaml
+name: Build and Deploy
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install docker-pussh
+        run: |
+          mkdir -p ~/.docker/cli-plugins
+          curl -sSL https://raw.githubusercontent.com/psviderski/unregistry/main/docker-pussh \
+            -o ~/.docker/cli-plugins/docker-pussh
+          chmod +x ~/.docker/cli-plugins/docker-pussh
+
+      - name: Setup SSH key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.CENTRAL_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          cat >> ~/.ssh/config << EOF
+          Host central
+            HostName ${{ secrets.CENTRAL_HOST }}
+            User root
+            IdentityFile ~/.ssh/deploy_key
+            StrictHostKeyChecking no
+          EOF
+
+      - name: Build and push to central
+        run: |
+          docker build -t myapp:${{ github.sha }} .
+          docker pussh myapp:${{ github.sha }} central
+
+      - name: Deploy via provisioner
+        run: |
+          curl -X POST "https://${{ secrets.MAESTRO_URL }}/v1/deploy" \
+            -H "Authorization: Bearer ${{ secrets.MAESTRO_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "service": "myapp",
+              "image": "myapp:${{ github.sha }}"
+            }'
+```
+
+### CI/CD Secrets Required
+
+| Secret | Purpose |
+|--------|---------|
+| `CENTRAL_SSH_KEY` | SSH private key to access central machine (for docker pussh) |
+| `CENTRAL_HOST` | IP/hostname of central machine |
+| `MAESTRO_TOKEN` | Admin token for provisioner daemon API |
+| `MAESTRO_URL` | URL of provisioner daemon |
+
+### Deploy API Endpoint
+
+**Add to provisioner daemon API:**
+
+```
+POST /v1/deploy
+```
+
+**Request:**
+```json
+{
+  "service": "myapp",
+  "image": "myapp:abc123",
+  "compose_file": "base64-encoded-compose.yaml"  // Optional, alternative to service+image
+}
+```
+
+**Implementation:**
+```go
+func (d *Daemon) HandleDeploy(w http.ResponseWriter, r *http.Request) {
+    var req DeployRequest
+    json.NewDecoder(r.Body).Decode(&req)
+
+    if req.ComposeFile != "" {
+        // Write compose file, run uc deploy
+        composePath := d.writeComposeFile(req.ComposeFile)
+        d.runUC("deploy", "-f", composePath)
+    } else {
+        // Update specific service image
+        // Either update compose and redeploy, or use uc service update
+        d.runUC("service", "update", req.Service, "--image", req.Image)
+    }
+}
+```
+
+### Local Development (OrbStack)
+
+For local dev on macOS with OrbStack:
+
+```bash
+# Option 1: docker pussh works with OrbStack VMs
+docker build -t myapp:dev .
+docker pussh myapp:dev my-vm.orb.local
+
+# Option 2: Use OrbStack's file sharing + build on VM
+orb push ./Dockerfile my-vm:/tmp/
+orb -m my-vm docker build -t myapp:dev /tmp/
+```
+
+### Key Points
+
+| Scenario | Image Transfer Method |
+|----------|----------------------|
+| CI/CD → Central | `docker pussh` (SSH tunnel, needs central's SSH key) |
+| Central → Workers | `uc image push` or `uc deploy` (daemon has worker SSH keys) |
+| Local dev (OrbStack) | `docker pussh` or `orb` commands |
+| Between workers | unregistry peer-to-peer pull |
+
+### Why No External Registry?
+
+1. **Security:** Images never leave your infrastructure
+2. **Simplicity:** No registry to maintain, no credentials to manage
+3. **Efficiency:** Layer deduplication, only transfer what's needed
+4. **Cost:** No registry hosting fees
+5. **Air-gap friendly:** Works in isolated networks
+
+---
+
 ## Appendix A: Development Commands
 
 ```bash
